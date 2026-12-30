@@ -394,7 +394,9 @@ b* = 17.0
 
 **Adaptive damping.** Applying the full measured delta each iteration can oscillate on frames with mixed lighting. Apply `delta * 0.7` per iteration. Converges in 3–4 passes instead of oscillating, and the result is stable.
 
-**Then apply exposure correction if warranted** — derived from `medianL`, targeting 50, clamped to ±15 so a deliberately low-key portrait isn't flattened into a snapshot.
+**Luminance bounds and roll-off.** The applied skin lightness shift (`appliedDeltaL`) is clamped to **±15 L\*** (`MAX_SKIN_L_SHIFT`) so dim indoor portraits are not over-lifted into clipping. Highlight/shadow roll-off asymptotes at **L\* 97.5 / 2.5** (inside §6.12's 98 / 2 clip and crush gates), leaving pixels already at or past those bounds unchanged when moving in that direction.
+
+**Then apply exposure correction if warranted** — targeting `medianL` = 50, clamped to ±15 so a deliberately low-key portrait isn't flattened into a snapshot. As a deliberate addition to the base target-50 rule: compare `pre = 50 - preShiftMedianL` and `post = 50 - postShiftMedianL`; if both have the same sign, take the one closer to zero (using the post-shift median when skin lift already moved toward 50, and preventing exposure from undoing an opposite-direction skin shift), and if their signs differ, apply 0. When the skin lightness shift and exposure push in the same direction, they share the **±15 L\* × scale** luminance budget rather than stacking.
 
 **What Portrait mode must never do:**
 

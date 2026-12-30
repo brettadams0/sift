@@ -42,10 +42,9 @@ object PortraitGrade {
      */
     const val SKIN_PRESERVE_BAND_L = 25f
 
-    /** §6.7: exposure correction targets this median L*, damped and clamped to ±15. */
+    /** §6.7: exposure correction targets this median L*, clamped to ±15. */
     const val EXPOSURE_TARGET_L = 50f
     const val EXPOSURE_MAX_SHIFT = 15f
-    const val EXPOSURE_GAIN = 0.5f
 
     /**
      * Maximum skin lightness lift/drop per grade, in L*. Matches [EXPOSURE_MAX_SHIFT]
@@ -183,7 +182,8 @@ object PortraitGrade {
         shiftWithRolloff(image, appliedL, appliedA, appliedB)
 
         val finalSkinL = rolloffL(
-            initial.first + appliedL,
+            initial.first,
+            appliedL,
             abs(appliedL).coerceAtMost(MAX_ROLLOFF_BAND_L),
             appliedL > 0f,
         )
@@ -191,12 +191,18 @@ object PortraitGrade {
         val finalSkinB = current.third + (appliedB - accumulatedB)
 
         // ---- Exposure correction, if warranted ----------------------------
-        // Measure median L* *after* the skin shift so the skin lift is not
-        // double-counted against the pre-grade analysis.medianL, and budget
-        // same-direction exposure against appliedL so the two do not stack past
-        // ±EXPOSURE_MAX_SHIFT * scale.
+        // Compare pre-shift and post-shift distance to EXPOSURE_TARGET_L (50):
+        // if they have the same sign, take the one closer to zero (preventing
+        // both double-counting and undoing an opposite-direction skin shift);
+        // if the skin shift crossed 50, apply no exposure. Then apply the ±15
+        // limit, scale, and shared same-direction limit with appliedL.
         val postShiftMedianL = measureMedianL(image)
-        val exposureAmount = exposureShift(postShiftMedianL, scale, priorLShift = appliedL)
+        val exposureAmount = exposureShift(
+            preShiftMedianL = analysis.medianL,
+            postShiftMedianL = postShiftMedianL,
+            strengthScale = scale,
+            priorLShift = appliedL,
+        )
         if (exposureAmount != 0f) {
             applyWeightedExposure(image, exposureAmount, finalSkinL)
         }
@@ -277,7 +283,7 @@ object PortraitGrade {
         val d = labImage.data
         var i = 0
         while (i < d.size) {
-            d[i] = rolloffL(d[i] + dl, band, liftingUp)
+            d[i] = rolloffL(d[i], dl, band, liftingUp)
             d[i + 1] += da
             d[i + 2] += db
             i += 3
@@ -285,17 +291,31 @@ object PortraitGrade {
     }
 
     /**
-     * C1-continuous exponential shoulder/toe keeping lifted highlights strictly
-     * below [HIGHLIGHT_CEILING_L] and lowered shadows strictly above [SHADOW_FLOOR_L].
+     * Exponential shoulder/toe keeping lifted highlights below [HIGHLIGHT_CEILING_L]
+     * and lowered shadows above [SHADOW_FLOOR_L]. Pixels already at or past the
+     * ceiling (when lifting) or floor (when darkening) are left unchanged so pure
+     * highlights/shadows do not drop and output remains monotonic across the bound.
      */
-    private fun rolloffL(shifted: Float, band: Float, liftingUp: Boolean): Float {
-        if (band <= 0.01f) return shifted
-        return if (liftingUp) {
+    internal fun rolloffL(l: Float, delta: Float, band: Float, liftingUp: Boolean): Float {
+        if (band <= 1e-4f) return l + delta
+        if (liftingUp) {
+            if (l >= HIGHLIGHT_CEILING_L) return l
+            val shifted = l + delta
             val knee = HIGHLIGHT_CEILING_L - band
-            if (shifted > knee) knee + band * (1f - exp(-(shifted - knee) / band)) else shifted
+            return if (shifted > knee) {
+                knee + band * (1f - exp(-(shifted - knee) / band))
+            } else {
+                shifted
+            }
         } else {
+            if (l <= SHADOW_FLOOR_L) return l
+            val shifted = l + delta
             val knee = SHADOW_FLOOR_L + band
-            if (shifted < knee) knee - band * (1f - exp(-(knee - shifted) / band)) else shifted
+            return if (shifted < knee) {
+                knee - band * (1f - exp(-(knee - shifted) / band))
+            } else {
+                shifted
+            }
         }
     }
 
@@ -337,14 +357,22 @@ object PortraitGrade {
     const val MAX_ROLLOFF_BAND_L = 20f
 
     private fun exposureShift(
-        medianL: Float,
+        preShiftMedianL: Float,
+        postShiftMedianL: Float,
         strengthScale: Float,
         priorLShift: Float = 0f,
     ): Float {
+        val pre = EXPOSURE_TARGET_L - preShiftMedianL
+        val post = EXPOSURE_TARGET_L - postShiftMedianL
+        val chosen = when {
+            pre > 0f && post > 0f -> minOf(pre, post)
+            pre < 0f && post < 0f -> maxOf(pre, post)
+            else -> 0f
+        }
         val maxShift = EXPOSURE_MAX_SHIFT * strengthScale
         // Clamped to ±15 so a deliberately low-key portrait is not flattened
         // into a snapshot (§6.7).
-        val raw = ((EXPOSURE_TARGET_L - medianL) * EXPOSURE_GAIN * strengthScale).coerceIn(-maxShift, maxShift)
+        val raw = (chosen.coerceIn(-EXPOSURE_MAX_SHIFT, EXPOSURE_MAX_SHIFT)) * strengthScale
         // When skin lightness and exposure push in the same direction, share the
         // ±EXPOSURE_MAX_SHIFT * strengthScale budget rather than stacking them.
         if (raw > 0f && priorLShift > 0f) {
@@ -383,7 +411,7 @@ object PortraitGrade {
             val l = d[i]
             val distance = (l - skinL) / SKIN_PRESERVE_BAND_L
             val weight = 1f - exp(-distance * distance)
-            val rolled = rolloffL(l + amount, band, liftingUp)
+            val rolled = rolloffL(l, amount, band, liftingUp)
             d[i] = l + (rolled - l) * weight
             i += 3
         }
@@ -396,7 +424,7 @@ object PortraitGrade {
         skinTargetL: Float,
         strengthScale: Float,
     ): Float {
-        val amount = exposureShift(medianL, strengthScale)
+        val amount = exposureShift(medianL, medianL, strengthScale)
         if (amount == 0f) return 0f
         ColorSpaces.linearToLab(image)
         applyWeightedExposure(image, amount, skinTargetL)

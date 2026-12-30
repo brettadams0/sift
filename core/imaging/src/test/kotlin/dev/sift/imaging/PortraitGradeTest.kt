@@ -234,37 +234,99 @@ class PortraitGradeTest {
         )
     }
 
-    /** Issue #2: exposure must be derived from the post-shift median, not pre-grade analysis.medianL. */
+    /**
+     * Issue #2: exposure must use the post-shift median when the skin shift already
+     * moved toward 50. Here appliedDeltaL (~+8) leaves ~+7 of shared budget, so the
+     * shared ±15 limit is NOT reached; only the post-shift median (~48 -> +2) keeps
+     * exposure well below the pre-grade median result (~+7..+10).
+     */
     @Test
-    @DisplayName("Exposure uses post-shift median so skin lift is not double-counted (issue #2)")
+    @DisplayName("Exposure uses post-shift median even below the shared ±15 limit (issue #2)")
     fun exposureUsesPostShiftMedian() {
         val gamma = SyntheticFrames.portrait(
-            skinRgb = Triple(148, 106, 86),
-            backgroundRgb = Triple(86, 86, 88),
+            skinRgb = Triple(186, 136, 112), // L* ~60 -> appliedDeltaL ~+8
+            backgroundRgb = Triple(92, 92, 94), // L* ~40 -> pre ~+10, post ~+2
         )
         val image = SyntheticFrames.toWorkingSpace(gamma)
         val before = FrameAnalyzer.analyze(image)
-        assertTrue(before.medianL < 42f, "fixture pre-grade medianL was ${before.medianL}, expected < 42")
-
         val params = PortraitGrade.apply(image, before, settings).params
 
-        // The skin lift (~+15 L*) already brings the frame median above EXPOSURE_TARGET_L (50),
-        // so exposure must not pile another positive lift on top.
+        val remainingBudget = PortraitGrade.EXPOSURE_MAX_SHIFT - params.appliedDeltaL
         assertTrue(
-            params.exposureAmount <= 0.5f,
-            "exposureAmount=${params.exposureAmount} double-counted pre-grade medianL=${before.medianL} " +
-                "after skin appliedDeltaL=${params.appliedDeltaL}",
+            remainingBudget > 5f,
+            "test fixture must leave >5 L* of shared budget, got $remainingBudget (appliedDeltaL=${params.appliedDeltaL})",
+        )
+        assertTrue(
+            params.exposureAmount in 0f..4.5f,
+            "exposureAmount=${params.exposureAmount} appears to use pre-grade medianL=${before.medianL} " +
+                "instead of post-shift median (appliedDeltaL=${params.appliedDeltaL}, remainingBudget=$remainingBudget)",
         )
     }
 
-    /** Issue #3: highlight and shadow roll-off shoulders must asymptote inside gate thresholds (98 / 2). */
+    /**
+     * Issue #2 (opposite signs of pre and post): when the skin shift carries the frame
+     * median across L* 50 (pre > 0, post < 0), exposure must be 0.
+     */
+    @Test
+    @DisplayName("Exposure is zero when skin shift crosses target median 50 (issue #2)")
+    fun exposureIsZeroWhenSkinShiftCrossesTargetMedian() {
+        val gamma = SyntheticFrames.portrait(
+            skinRgb = Triple(176, 128, 104), // L* ~57 -> appliedDeltaL ~+11
+            backgroundRgb = Triple(106, 106, 108), // L* ~45 -> pre ~+5, post ~-6
+        )
+        val image = SyntheticFrames.toWorkingSpace(gamma)
+        val before = FrameAnalyzer.analyze(image)
+        assertTrue(before.medianL < PortraitGrade.EXPOSURE_TARGET_L, "pre-grade median must be < 50")
+
+        val params = PortraitGrade.apply(image, before, settings).params
+        assertEquals(
+            0f,
+            params.exposureAmount,
+            0.01f,
+            "exposure must be 0 when skin shift (+${params.appliedDeltaL}) crosses median 50 from ${before.medianL}",
+        )
+    }
+
+    /**
+     * Opposite-direction skin shift and exposure: when skin is slightly bright (appliedDeltaL < 0)
+     * on a dark background (pre > 0, post > pre), exposure uses the pre-shift distance (closer
+     * to zero) rather than inflating to undo the skin shift.
+     */
+    @Test
+    @DisplayName("Opposite-direction skin shift and exposure use the smaller pre-shift bound")
+    fun oppositeDirectionSkinShiftAndExposureUsePreShiftBound() {
+        val gamma = SyntheticFrames.portrait(
+            skinRgb = Triple(234, 182, 156), // L* ~75 -> appliedDeltaL ~-7
+            backgroundRgb = Triple(88, 88, 90), // L* ~38 -> pre ~+12, post ~+19
+        )
+        val image = SyntheticFrames.toWorkingSpace(gamma)
+        val before = FrameAnalyzer.analyze(image)
+        val preExpected = PortraitGrade.EXPOSURE_TARGET_L - before.medianL
+        val params = PortraitGrade.apply(image, before, settings).params
+
+        assertTrue(params.appliedDeltaL < -3f, "expected negative skin L* shift, got ${params.appliedDeltaL}")
+        assertTrue(preExpected in 8f..13.5f, "expected pre-shift distance in [8, 13.5], got $preExpected")
+        assertEquals(
+            preExpected,
+            params.exposureAmount,
+            0.5f,
+            "opposite-direction exposure should match pre-shift distance ($preExpected), not inflated post-shift",
+        )
+    }
+
+    /**
+     * Issue #3: highlight and shadow roll-off shoulders must asymptote inside gate thresholds (98 / 2).
+     * Uses a ~6 L* shift (< 10 L*) where the old 100/0 asymptote measurably clips a 96.4 L* patch
+     * and crushes a 3.6 L* patch.
+     */
     @Test
     @DisplayName("Portrait roll-off shoulders stay inside 98/2 clip and crush bounds (issue #3)")
     fun shouldersStayInsideGateBounds() {
-        // Highlight shoulder: dim skin (positive shift) + bright patch at L* ~96.2 (< 98).
+        // Highlight shoulder: ~+6 L* skin shift + bright patch at L* ~96.4 (< 98);
+        // background near L* 50 keeps exposure negligible so the shoulder is isolated.
         val brightGamma = SyntheticFrames.portrait(
-            skinRgb = Triple(156, 110, 88),
-            backgroundRgb = Triple(130, 130, 130),
+            skinRgb = Triple(192, 142, 118),
+            backgroundRgb = Triple(120, 120, 120),
         )
         paintHorizontalBand(brightGamma, yStart = 0, yEnd = 38, value = 0.955f)
         val brightImage = SyntheticFrames.toWorkingSpace(brightGamma)
@@ -277,12 +339,12 @@ class PortraitGradeTest {
             "highlight shoulder placed ${clipIncrease * 100f}% pixels above L* ${FrameAnalyzer.CLIPPED_HIGHLIGHT_L}",
         )
 
-        // Shadow shoulder: very bright skin (negative shift) + dark patch at L* ~4.3 (> 2).
+        // Shadow shoulder: ~-6 L* skin shift + dark patch at L* ~3.6 (> 2).
         val darkGamma = SyntheticFrames.portrait(
-            skinRgb = Triple(246, 206, 186),
-            backgroundRgb = Triple(150, 150, 150),
+            skinRgb = Triple(230, 178, 152),
+            backgroundRgb = Triple(124, 124, 124),
         )
-        paintHorizontalBand(darkGamma, yStart = darkGamma.height - 38, yEnd = darkGamma.height, value = 0.055f)
+        paintHorizontalBand(darkGamma, yStart = darkGamma.height - 38, yEnd = darkGamma.height, value = 0.048f)
         val darkImage = SyntheticFrames.toWorkingSpace(darkGamma)
         val darkBefore = FrameAnalyzer.analyze(darkImage)
         PortraitGrade.apply(darkImage, darkBefore, settings)
@@ -292,6 +354,54 @@ class PortraitGradeTest {
             crushIncrease <= 0.0001f,
             "shadow shoulder placed ${crushIncrease * 100f}% pixels below L* ${FrameAnalyzer.CRUSHED_SHADOW_L}",
         )
+    }
+
+    /** Monotonicity around 2.5 / 97.5, preservation of already-clipped/crushed pixels, and continuity at band = 0.01. */
+    @Test
+    @DisplayName("Roll-off is monotonic across [0, 100], preserves past-bound pixels, and has no jump at band = 0.01")
+    fun rolloffIsMonotonicAndContinuousAcrossSmallBand() {
+        val sampleLs = buildList {
+            for (k in 0..1000) add(k * 0.1f) // 0.0..100.0 in 0.1 steps
+            for (k in 0..40) add(2.3f + k * 0.01f) // fine grid around 2.5
+            for (k in 0..40) add(97.3f + k * 0.01f) // fine grid around 97.5
+        }.sorted()
+
+        for (delta in listOf(-15f, -6f, -0.011f, -0.009f, 0.009f, 0.011f, 6f, 15f)) {
+            val band = abs(delta).coerceAtMost(PortraitGrade.MAX_ROLLOFF_BAND_L)
+            val liftingUp = delta > 0f
+            var prev = Float.NEGATIVE_INFINITY
+            for (l in sampleLs) {
+                val out = PortraitGrade.rolloffL(l, delta, band, liftingUp)
+                assertTrue(
+                    out >= prev - 1e-5f,
+                    "rolloffL non-monotonic for delta=$delta at l=$l: out=$out < prev=$prev",
+                )
+                prev = out
+            }
+            if (liftingUp) {
+                assertEquals(97.5f, PortraitGrade.rolloffL(97.5f, delta, band, true), 1e-5f)
+                assertEquals(100f, PortraitGrade.rolloffL(100f, delta, band, true), 1e-5f)
+            } else {
+                assertEquals(2.5f, PortraitGrade.rolloffL(2.5f, delta, band, false), 1e-5f)
+                assertEquals(0f, PortraitGrade.rolloffL(0f, delta, band, false), 1e-5f)
+            }
+        }
+
+        // Continuity across band = 0.01: no sudden step for any luminance in [0, 100].
+        for (l in sampleLs) {
+            val belowUp = PortraitGrade.rolloffL(l, 0.009f, 0.009f, true)
+            val aboveUp = PortraitGrade.rolloffL(l, 0.011f, 0.011f, true)
+            assertTrue(
+                abs(aboveUp - belowUp) < 0.02f,
+                "discontinuity across band=0.01 (up) at l=$l: $belowUp -> $aboveUp",
+            )
+            val belowDown = PortraitGrade.rolloffL(l, -0.009f, 0.009f, false)
+            val aboveDown = PortraitGrade.rolloffL(l, -0.011f, 0.011f, false)
+            assertTrue(
+                abs(aboveDown - belowDown) < 0.02f,
+                "discontinuity across band=0.01 (down) at l=$l: $belowDown -> $aboveDown",
+            )
+        }
     }
 
     private fun paintHorizontalBand(image: FloatImage, yStart: Int, yEnd: Int, value: Float) {
