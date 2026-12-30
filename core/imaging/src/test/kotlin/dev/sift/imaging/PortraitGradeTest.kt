@@ -297,8 +297,8 @@ class PortraitGradeTest {
 
     /**
      * Opposite-direction skin shift and exposure: when skin is slightly bright (appliedDeltaL < 0)
-     * on a dark background (pre > 0, post > pre), exposure uses the pre-shift distance (closer
-     * to zero) rather than inflating to undo the skin shift.
+     * on a dark background (pre > 0, post > pre), exposure uses the pre-shift distance to 50
+     * so it does not grow to compensate for the skin shift.
      */
     @Test
     @DisplayName("Opposite-direction skin shift and exposure use the smaller pre-shift bound")
@@ -323,18 +323,15 @@ class PortraitGradeTest {
     }
 
     /**
-     * Issue #3: highlight and shadow roll-off shoulders must asymptote inside gate thresholds (98 / 2).
-     * Uses a ~6 L* shift (< 10 L*) where the old 100/0 asymptote measurably clips a 96.4 L* patch
-     * and crushes a 3.6 L* patch.
+     * Issue #3 (highlight): highlight roll-off shoulder must asymptote inside L* 98.
+     * Uses a ~6 L* shift (< 10 L*) where the old 100 ceiling measurably clips a ~96.4 L* patch.
      */
     @Test
-    @DisplayName("Portrait roll-off shoulders stay inside 98/2 clip and crush bounds (issue #3)")
-    fun shouldersStayInsideGateBounds() {
-        // Highlight shoulder: ~+6 L* skin shift + bright patch at L* ~96.4 (< 98);
-        // background near L* 50 keeps exposure negligible so the shoulder is isolated.
+    @DisplayName("Portrait highlight roll-off shoulder stays inside L* 98 clip bound (issue #3)")
+    fun highlightShoulderStaysInsideClipBound() {
         val brightGamma = SyntheticFrames.portrait(
-            skinRgb = Triple(192, 142, 118),
-            backgroundRgb = Triple(120, 120, 120),
+            skinRgb = Triple(178, 130, 106), // L* ~61 -> ~+7 L* lift (< 10 L*)
+            backgroundRgb = Triple(120, 120, 120), // L* ~50 -> negligible exposure
         )
         paintHorizontalBand(brightGamma, yStart = 0, yEnd = 38, value = 0.955f)
         val brightImage = SyntheticFrames.toWorkingSpace(brightGamma)
@@ -346,8 +343,15 @@ class PortraitGradeTest {
             clipIncrease <= 0.0001f,
             "highlight shoulder placed ${clipIncrease * 100f}% pixels above L* ${FrameAnalyzer.CLIPPED_HIGHLIGHT_L}",
         )
+    }
 
-        // Shadow shoulder: ~-6 L* skin shift + dark patch at L* ~3.6 (> 2).
+    /**
+     * Issue #3 (shadow): shadow roll-off toe must asymptote inside L* 2.
+     * Uses a ~-6 L* shift where the old 0 floor measurably crushes a ~3.6 L* patch.
+     */
+    @Test
+    @DisplayName("Portrait shadow roll-off toe stays inside L* 2 crush bound (issue #3)")
+    fun shadowShoulderStaysInsideCrushBound() {
         val darkGamma = SyntheticFrames.portrait(
             skinRgb = Triple(230, 178, 152),
             backgroundRgb = Triple(124, 124, 124),
@@ -364,28 +368,47 @@ class PortraitGradeTest {
         )
     }
 
-    /** Monotonicity around 2.5 / 97.5, preservation of already-clipped/crushed pixels, and continuity at band = 0.01. */
+    /** Monotonicity, continuity across 2.5 / 97.5 (no step), direction preservation, and continuity at band = 0.01. */
     @Test
-    @DisplayName("Roll-off is monotonic across [0, 100], preserves past-bound pixels, and has no jump at band = 0.01")
+    @DisplayName("Roll-off is monotonic and continuous across 2.5, 97.5, and band = 0.01")
     fun rolloffIsMonotonicAndContinuousAcrossSmallBand() {
-        val sampleLs = buildList {
-            for (k in 0..1000) add(k * 0.1f) // 0.0..100.0 in 0.1 steps
-            for (k in 0..40) add(2.3f + k * 0.01f) // fine grid around 2.5
-            for (k in 0..40) add(97.3f + k * 0.01f) // fine grid around 97.5
-        }.sorted()
+        val coarseLs = (0..1000).map { it * 0.1f }
+        val fineShadowLs = (0..40).map { 2.30f + it * 0.01f } // 2.30..2.70 in 0.01 steps
+        val fineHighlightLs = (0..40).map { 97.30f + it * 0.01f } // 97.30..97.70 in 0.01 steps
+        val allSampleLs = (coarseLs + fineShadowLs + fineHighlightLs).sorted()
 
-        for (delta in listOf(-15f, -6f, -0.011f, -0.009f, 0.009f, 0.011f, 6f, 15f)) {
+        for (delta in listOf(-15f, -6f, -2f, -0.011f, -0.009f, 0.009f, 0.011f, 2f, 6f, 15f)) {
             val band = abs(delta).coerceAtMost(PortraitGrade.MAX_ROLLOFF_BAND_L)
             val liftingUp = delta > 0f
             var prev = Float.NEGATIVE_INFINITY
-            for (l in sampleLs) {
+            for (l in allSampleLs) {
                 val out = PortraitGrade.rolloffL(l, delta, band, liftingUp)
                 assertTrue(
                     out >= prev - 1e-5f,
                     "rolloffL non-monotonic for delta=$delta at l=$l: out=$out < prev=$prev",
                 )
+                if (liftingUp) {
+                    assertTrue(out >= l - 1e-5f, "lift darkened pixel l=$l to $out for delta=$delta")
+                } else {
+                    assertTrue(out <= l + 1e-5f, "darkening brightened pixel l=$l to $out for delta=$delta")
+                }
                 prev = out
             }
+
+            // Neighbouring 0.01-step samples across 2.5 and 97.5 must not jump (no step at bounds).
+            for (fineGrid in listOf(fineShadowLs, fineHighlightLs)) {
+                for (idx in 1 until fineGrid.size) {
+                    val l0 = fineGrid[idx - 1]
+                    val l1 = fineGrid[idx]
+                    val y0 = PortraitGrade.rolloffL(l0, delta, band, liftingUp)
+                    val y1 = PortraitGrade.rolloffL(l1, delta, band, liftingUp)
+                    assertTrue(
+                        y1 - y0 <= 0.05f,
+                        "step jump for delta=$delta across [$l0, $l1]: $y0 -> $y1 (jump=${y1 - y0})",
+                    )
+                }
+            }
+
             if (liftingUp) {
                 assertEquals(97.5f, PortraitGrade.rolloffL(97.5f, delta, band, true), 1e-5f)
                 assertEquals(100f, PortraitGrade.rolloffL(100f, delta, band, true), 1e-5f)
@@ -396,7 +419,7 @@ class PortraitGradeTest {
         }
 
         // Continuity across band = 0.01: no sudden step for any luminance in [0, 100].
-        for (l in sampleLs) {
+        for (l in allSampleLs) {
             val belowUp = PortraitGrade.rolloffL(l, 0.009f, 0.009f, true)
             val aboveUp = PortraitGrade.rolloffL(l, 0.011f, 0.011f, true)
             assertTrue(

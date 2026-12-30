@@ -192,10 +192,12 @@ object PortraitGrade {
 
         // ---- Exposure correction, if warranted ----------------------------
         // Compare pre-shift and post-shift distance to EXPOSURE_TARGET_L (50):
-        // if they have the same sign, take the one closer to zero (preventing
-        // both double-counting and undoing an opposite-direction skin shift);
-        // if the skin shift crossed 50, apply no exposure. Then apply the ±15
-        // limit, scale, and shared same-direction limit with appliedL.
+        // if they have the same sign, take the one closer to zero (using the
+        // post-shift distance when the skin shift moved toward 50, and keeping
+        // the pre-shift distance when the skin shift moved away from 50 so
+        // exposure does not grow to compensate for the skin shift); if the
+        // skin shift crossed 50, apply no exposure. Then apply the ±15 limit,
+        // scale, and shared same-direction limit with appliedL.
         val postShiftMedianL = measureMedianL(image)
         val exposureAmount = exposureShift(
             preShiftMedianL = analysis.medianL,
@@ -292,30 +294,30 @@ object PortraitGrade {
 
     /**
      * Exponential shoulder/toe keeping lifted highlights below [HIGHLIGHT_CEILING_L]
-     * and lowered shadows above [SHADOW_FLOOR_L]. Pixels already at or past the
-     * ceiling (when lifting) or floor (when darkening) are left unchanged so pure
-     * highlights/shadows do not drop and output remains monotonic across the bound.
+     * and lowered shadows above [SHADOW_FLOOR_L]. Using `maxOf(l, shoulder)` when
+     * lifting and `minOf(l, toe)` when darkening keeps the curve continuous and
+     * monotonic across 97.5 / 2.5 and guarantees a lift never darkens any pixel
+     * (and darkening never brightens any pixel).
      */
     internal fun rolloffL(l: Float, delta: Float, band: Float, liftingUp: Boolean): Float {
         if (band <= 1e-4f) return l + delta
-        if (liftingUp) {
-            if (l >= HIGHLIGHT_CEILING_L) return l
-            val shifted = l + delta
+        val shifted = l + delta
+        return if (liftingUp) {
             val knee = HIGHLIGHT_CEILING_L - band
-            return if (shifted > knee) {
+            val shoulder = if (shifted > knee) {
                 knee + band * (1f - exp(-(shifted - knee) / band))
             } else {
                 shifted
             }
+            maxOf(l, shoulder)
         } else {
-            if (l <= SHADOW_FLOOR_L) return l
-            val shifted = l + delta
             val knee = SHADOW_FLOOR_L + band
-            return if (shifted < knee) {
+            val toe = if (shifted < knee) {
                 knee - band * (1f - exp(-(knee - shifted) / band))
             } else {
                 shifted
             }
+            minOf(l, toe)
         }
     }
 
