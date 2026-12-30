@@ -330,13 +330,17 @@ class PortraitGradeTest {
     @DisplayName("Portrait highlight roll-off shoulder stays inside L* 98 clip bound (issue #3)")
     fun highlightShoulderStaysInsideClipBound() {
         val brightGamma = SyntheticFrames.portrait(
-            skinRgb = Triple(178, 130, 106), // L* ~61 -> ~+7 L* lift (< 10 L*)
-            backgroundRgb = Triple(120, 120, 120), // L* ~50 -> negligible exposure
+            skinRgb = Triple(172, 124, 100), // L* ~60 after shading -> ~+8 L* lift (< 10 L*)
+            backgroundRgb = Triple(115, 115, 115), // L* ~48.5 -> small non-negative exposure
         )
-        paintHorizontalBand(brightGamma, yStart = 0, yEnd = 38, value = 0.955f)
+        paintHorizontalBand(brightGamma, yStart = 0, yEnd = 38, value = 0.965f)
         val brightImage = SyntheticFrames.toWorkingSpace(brightGamma)
         val brightBefore = FrameAnalyzer.analyze(brightImage)
-        PortraitGrade.apply(brightImage, brightBefore, settings)
+        val params = PortraitGrade.apply(brightImage, brightBefore, settings).params
+        assertTrue(
+            params.appliedDeltaL in 2f..10f,
+            "fixture must produce a positive skin L* lift in 2..10, got ${params.appliedDeltaL}",
+        )
         val brightAfter = FrameAnalyzer.analyze(brightImage)
         val clipIncrease = brightAfter.clippedHighlightFraction - brightBefore.clippedHighlightFraction
         assertTrue(
