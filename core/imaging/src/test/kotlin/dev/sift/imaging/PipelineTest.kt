@@ -118,6 +118,22 @@ class PipelineTest {
         // leave the review UI (§9.4) unable to say what was tried, and a
         // rejection reason (§9.5) meaningless.
         assertEquals(GradeProfile.PORTRAIT, result.profile)
+
+        // Issue #4: fallback report must retain the attempted count, gate measurements,
+        // and derived parameters from the last failed attempt rather than dropping them.
+        assertTrue(result.gates.fallbackReason!!.contains("after ${result.gates.attempts} attempts"), "attempts count should match fallbackReason")
+        assertTrue(
+            result.gates.results.isNotEmpty(),
+            "fallback report should retain the last attempt's gate results",
+        )
+        val skinGate = result.gates.result(QualityGate.SKIN_RANGE)
+        assertNotNull(skinGate, "fallback report missing SKIN_RANGE gate measurement")
+        assertTrue(!skinGate!!.passed, "SKIN_RANGE gate should be recorded as failed")
+        assertTrue(skinGate.measured.isFinite(), "SKIN_RANGE measured value must be finite")
+        assertNotNull(
+            result.derived.portrait,
+            "fallback report should retain the attempted portrait DerivedParams",
+        )
     }
 
     @Test
@@ -196,5 +212,52 @@ class PipelineTest {
         val expected = QualityGate.entries.toSet() - QualityGate.SKIN_RANGE
         assertEquals(expected, gates, "not every applicable gate was evaluated")
         assertTrue(result.gates.results.all { it.measured.isFinite() })
+    }
+
+    @Test
+    @DisplayName("Multi-attempt fallback preserves attempts count, gate results, and derived params (issue #4)")
+    fun multiAttemptFallbackPreservesDetails() {
+        // Target b* 26 fails SKIN_RANGE without tripping CHROMA_SANITY, so the pipeline
+        // retries once at damping 0.4 and falls back after 2 attempts.
+        val outOfGuard = GradeSettings.VALIDATED_DEFAULTS.copy(portraitTargetB = 26f)
+        val result = Pipeline.process(request(SyntheticFrames.portrait(), settings = outOfGuard))
+
+        assertTrue(result.fellBackToOriginal, "expected fallback after retries")
+        assertEquals(2, result.gates.attempts, "fallback report must record 2 attempts, not 1")
+        assertTrue(
+            result.gates.fallbackReason!!.contains("after 2 attempts"),
+            "fallback reason mismatch: ${result.gates.fallbackReason}",
+        )
+        val skinGate = result.gates.result(QualityGate.SKIN_RANGE)
+        assertNotNull(skinGate, "fallback report missing SKIN_RANGE result")
+        assertTrue(!skinGate!!.passed)
+        assertNotNull(result.derived.portrait, "fallback report missing attempted portrait params")
+    }
+
+    @Test
+    @DisplayName("Dim indoor portrait with highlights passes full pipeline without fallback (issues #1-#3)")
+    fun dimIndoorPortraitPassesPipeline() {
+        val gamma = SyntheticFrames.portrait(
+            skinRgb = Triple(132, 92, 74),
+            backgroundRgb = Triple(38, 38, 40),
+        )
+        // Smooth bright highlight glow (~8% of frame, peaking around L* 88) at the top.
+        for (y in 0 until 80) {
+            val t = ((80 - y) / 80f)
+            val glow = 0.15f + (0.86f - 0.15f) * t * t
+            for (x in 0 until gamma.width) {
+                val i = gamma.index(x, y)
+                gamma.data[i] = maxOf(gamma.data[i], glow)
+                gamma.data[i + 1] = maxOf(gamma.data[i + 1], glow)
+                gamma.data[i + 2] = maxOf(gamma.data[i + 2], glow)
+            }
+        }
+        val result = Pipeline.process(request(gamma))
+        assertEquals(GradeProfile.PORTRAIT, result.profile)
+        assertTrue(
+            !result.fellBackToOriginal,
+            "dim indoor portrait fell back: ${result.gates.fallbackReason}",
+        )
+        assertTrue(result.gates.allPassed, "failed gates: ${result.gates.failed}")
     }
 }

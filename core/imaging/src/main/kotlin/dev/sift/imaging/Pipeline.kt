@@ -139,6 +139,7 @@ object Pipeline {
         var toneScale = 1f
         var denoiseScale = 1f
         var lastFailure: String? = null
+        var lastOutcome: Attempt? = null
 
         while (attempt < MAX_ATTEMPTS) {
             attempt++
@@ -153,6 +154,7 @@ object Pipeline {
                 denoiseScale = denoiseScale,
             )
 
+            lastOutcome = outcome
             val failures = outcome.gateResults.filter { !it.passed }
             if (failures.isEmpty()) {
                 return outcome.toResult(
@@ -203,6 +205,8 @@ object Pipeline {
             reason = "quality gate failed after $attempt attempts: $lastFailure",
             fellBack = true,
             started = started,
+            lastOutcome = lastOutcome,
+            attempts = attempt,
         )
     }
 
@@ -421,6 +425,8 @@ object Pipeline {
         reason: String,
         fellBack: Boolean,
         started: Long,
+        lastOutcome: Attempt? = null,
+        attempts: Int = 1,
     ): Result {
         val cropped = cropFor(request.preset, linear.copy(), analysis, 1f)
         val outputSize = outputSizeFor(request.preset, cropped.size)
@@ -442,13 +448,17 @@ object Pipeline {
             contentClass = contentClass,
             analysisBefore = analysis,
             analysisAfter = analysisAfter,
-            derived = DerivedParams(
+            derived = lastOutcome?.derived ?: DerivedParams(
                 profile = attemptedProfile,
                 contentClass = contentClass,
                 strengthScale = request.settings.strengthScale,
             ),
             gates = if (fellBack) {
-                GateReport.fallback(reason)
+                GateReport.fallback(
+                    reason = reason,
+                    results = lastOutcome?.gateResults ?: emptyList(),
+                    attempts = attempts,
+                )
             } else {
                 GateReport(emptyList(), attempts = 1, fellBackToOriginal = false, fallbackReason = reason)
             },

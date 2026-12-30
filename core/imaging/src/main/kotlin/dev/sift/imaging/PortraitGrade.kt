@@ -42,9 +42,26 @@ object PortraitGrade {
      */
     const val SKIN_PRESERVE_BAND_L = 25f
 
-    /** §6.7: exposure correction targets this median L*, clamped to ±15. */
+    /** §6.7: exposure correction targets this median L*, damped and clamped to ±15. */
     const val EXPOSURE_TARGET_L = 50f
     const val EXPOSURE_MAX_SHIFT = 15f
+    const val EXPOSURE_GAIN = 0.5f
+
+    /**
+     * Maximum skin lightness lift/drop per grade, in L*. Matches [EXPOSURE_MAX_SHIFT]
+     * so dim indoor portraits do not stack an unbounded skin lift on top of exposure
+     * and clip highlights.
+     */
+    const val MAX_SKIN_L_SHIFT = EXPOSURE_MAX_SHIFT
+
+    /**
+     * Asymptotes for luminance roll-off, matching [SceneGrade.COMPOSED_WHITE_CEILING_L].
+     * Kept half an L* unit inside [FrameAnalyzer.CLIPPED_HIGHLIGHT_L] (98) and
+     * [FrameAnalyzer.CRUSHED_SHADOW_L] (2) so the shoulder never places pixels
+     * into the band the §6.12 gates count as newly clipped or crushed.
+     */
+    const val HIGHLIGHT_CEILING_L = 97.5f
+    const val SHADOW_FLOOR_L = 2.5f
 
     data class Result(
         val params: DerivedParams.PortraitParams,
@@ -93,7 +110,7 @@ object PortraitGrade {
             // or heavily shadowed subject. Anchoring on a handful of pixels is
             // worse than not anchoring, so no colour move is made and the frame
             // gets exposure treatment only.
-            val exposure = applyExposure(image, analysis, targetL, settings.strengthScale)
+            val exposure = applyExposure(image, analysis.medianL, targetL, settings.strengthScale * toneScale)
             return Result(
                 params = DerivedParams.PortraitParams(
                     targetL = targetL, targetA = targetA, targetB = targetB,
@@ -157,7 +174,7 @@ object PortraitGrade {
         // "Reduced strength" regrades (§9.5) scale the colour move too — the
         // whole point is a gentler version of the same decision.
         val scale = settings.strengthScale * toneScale
-        val appliedL = accumulatedL * scale
+        val appliedL = accumulatedL.coerceIn(-MAX_SKIN_L_SHIFT, MAX_SKIN_L_SHIFT) * scale
         val appliedA = accumulatedA * scale
         val appliedB = accumulatedB * scale
 
@@ -165,12 +182,21 @@ object PortraitGrade {
         ColorSpaces.linearToLab(image)
         shiftWithRolloff(image, appliedL, appliedA, appliedB)
 
-        val finalSkinL = initial.first + appliedL
+        val finalSkinL = rolloffL(
+            initial.first + appliedL,
+            abs(appliedL).coerceAtMost(MAX_ROLLOFF_BAND_L),
+            appliedL > 0f,
+        )
         val finalSkinA = current.second + (appliedA - accumulatedA)
         val finalSkinB = current.third + (appliedB - accumulatedB)
 
         // ---- Exposure correction, if warranted ----------------------------
-        val exposureAmount = exposureShift(analysis, scale)
+        // Measure median L* *after* the skin shift so the skin lift is not
+        // double-counted against the pre-grade analysis.medianL, and budget
+        // same-direction exposure against appliedL so the two do not stack past
+        // ±EXPOSURE_MAX_SHIFT * scale.
+        val postShiftMedianL = measureMedianL(image)
+        val exposureAmount = exposureShift(postShiftMedianL, scale, priorLShift = appliedL)
         if (exposureAmount != 0f) {
             applyWeightedExposure(image, exposureAmount, finalSkinL)
         }
@@ -245,26 +271,60 @@ object PortraitGrade {
         if (dl == 0f && da == 0f && db == 0f) return
 
         // Only the overflow needs bending, so the band is as wide as the shift.
-        val band = kotlin.math.abs(dl).coerceAtMost(MAX_ROLLOFF_BAND_L)
+        val band = abs(dl).coerceAtMost(MAX_ROLLOFF_BAND_L)
         val liftingUp = dl > 0f
-        val knee = if (liftingUp) 100f - band else band
 
         val d = labImage.data
         var i = 0
         while (i < d.size) {
-            val shifted = d[i] + dl
-            d[i] = when {
-                band <= 0.01f -> shifted
-                liftingUp && shifted > knee ->
-                    knee + band * (1f - exp(-(shifted - knee) / band))
-                !liftingUp && shifted < knee ->
-                    knee - band * (1f - exp(-(knee - shifted) / band))
-                else -> shifted
-            }
+            d[i] = rolloffL(d[i] + dl, band, liftingUp)
             d[i + 1] += da
             d[i + 2] += db
             i += 3
         }
+    }
+
+    /**
+     * C1-continuous exponential shoulder/toe keeping lifted highlights strictly
+     * below [HIGHLIGHT_CEILING_L] and lowered shadows strictly above [SHADOW_FLOOR_L].
+     */
+    private fun rolloffL(shifted: Float, band: Float, liftingUp: Boolean): Float {
+        if (band <= 0.01f) return shifted
+        return if (liftingUp) {
+            val knee = HIGHLIGHT_CEILING_L - band
+            if (shifted > knee) knee + band * (1f - exp(-(shifted - knee) / band)) else shifted
+        } else {
+            val knee = SHADOW_FLOOR_L + band
+            if (shifted < knee) knee - band * (1f - exp(-(knee - shifted) / band)) else shifted
+        }
+    }
+
+    /** Stride-sampled median L* of a LAB image, for post-shift exposure measurement. */
+    private fun measureMedianL(labImage: FloatImage): Float {
+        labImage.requireSpace(ColorSpaceTag.LAB, "measureMedianL")
+        val w = labImage.width
+        val h = labImage.height
+        val longEdge = maxOf(w, h)
+        val stride = if (longEdge <= FrameAnalyzer.PROXY_LONG_EDGE) {
+            1
+        } else {
+            (longEdge / FrameAnalyzer.PROXY_LONG_EDGE).coerceAtLeast(1)
+        }
+        val bins = IntArray(Statistics.HISTOGRAM_BINS)
+        val scale = Statistics.HISTOGRAM_BINS / 100f
+        val d = labImage.data
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val l = d[(y * w + x) * 3]
+                val bin = (l * scale).toInt().coerceIn(0, bins.lastIndex)
+                bins[bin]++
+                x += stride
+            }
+            y += stride
+        }
+        return Statistics.Histogram(0f, 100f, bins).median()
     }
 
     /**
@@ -276,12 +336,24 @@ object PortraitGrade {
      */
     const val MAX_ROLLOFF_BAND_L = 20f
 
-    private fun exposureShift(analysis: FrameAnalysis, strengthScale: Float): Float {
-        val raw = (EXPOSURE_TARGET_L - analysis.medianL)
-            .coerceIn(-EXPOSURE_MAX_SHIFT, EXPOSURE_MAX_SHIFT)
+    private fun exposureShift(
+        medianL: Float,
+        strengthScale: Float,
+        priorLShift: Float = 0f,
+    ): Float {
+        val maxShift = EXPOSURE_MAX_SHIFT * strengthScale
         // Clamped to ±15 so a deliberately low-key portrait is not flattened
         // into a snapshot (§6.7).
-        return raw * strengthScale
+        val raw = ((EXPOSURE_TARGET_L - medianL) * EXPOSURE_GAIN * strengthScale).coerceIn(-maxShift, maxShift)
+        // When skin lightness and exposure push in the same direction, share the
+        // ±EXPOSURE_MAX_SHIFT * strengthScale budget rather than stacking them.
+        if (raw > 0f && priorLShift > 0f) {
+            return raw.coerceAtMost((maxShift - priorLShift).coerceAtLeast(0f))
+        }
+        if (raw < 0f && priorLShift < 0f) {
+            return raw.coerceAtLeast(-(maxShift + priorLShift).coerceAtLeast(0f))
+        }
+        return raw
     }
 
     /**
@@ -295,15 +367,24 @@ object PortraitGrade {
      * move. That is what "if warranted" is doing in §6.7 — the frame median and
      * the skin anchor disagree precisely when the *background* is the thing that
      * is mis-exposed.
+     *
+     * The target offset is rolled off against [HIGHLIGHT_CEILING_L] / [SHADOW_FLOOR_L]
+     * before applying the skin-preservation weight so highlights and shadows far from
+     * skin lightness cannot undo the shoulder applied by [shiftWithRolloff].
      */
     private fun applyWeightedExposure(labImage: FloatImage, amount: Float, skinL: Float) {
         labImage.requireSpace(ColorSpaceTag.LAB, "applyWeightedExposure")
+        if (amount == 0f) return
+        val band = abs(amount).coerceAtMost(MAX_ROLLOFF_BAND_L)
+        val liftingUp = amount > 0f
         val d = labImage.data
         var i = 0
         while (i < d.size) {
-            val distance = (d[i] - skinL) / SKIN_PRESERVE_BAND_L
+            val l = d[i]
+            val distance = (l - skinL) / SKIN_PRESERVE_BAND_L
             val weight = 1f - exp(-distance * distance)
-            d[i] += amount * weight
+            val rolled = rolloffL(l + amount, band, liftingUp)
+            d[i] = l + (rolled - l) * weight
             i += 3
         }
     }
@@ -311,11 +392,11 @@ object PortraitGrade {
     /** Exposure-only path for frames with no measurable skin. */
     private fun applyExposure(
         image: FloatImage,
-        analysis: FrameAnalysis,
+        medianL: Float,
         skinTargetL: Float,
         strengthScale: Float,
     ): Float {
-        val amount = exposureShift(analysis, strengthScale)
+        val amount = exposureShift(medianL, strengthScale)
         if (amount == 0f) return 0f
         ColorSpaces.linearToLab(image)
         applyWeightedExposure(image, amount, skinTargetL)
