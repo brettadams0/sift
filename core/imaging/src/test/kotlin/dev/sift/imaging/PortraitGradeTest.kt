@@ -244,22 +244,30 @@ class PortraitGradeTest {
     @DisplayName("Exposure uses post-shift median even below the shared ±15 limit (issue #2)")
     fun exposureUsesPostShiftMedian() {
         val gamma = SyntheticFrames.portrait(
-            skinRgb = Triple(186, 136, 112), // L* ~60 -> appliedDeltaL ~+8
-            backgroundRgb = Triple(92, 92, 94), // L* ~40 -> pre ~+10, post ~+2
+            skinRgb = Triple(164, 118, 96), // L* ~59 -> appliedDeltaL ~+9
+            backgroundRgb = Triple(92, 92, 94), // L* ~39.4 -> pre ~+10.6, post ~+1.6
         )
         val image = SyntheticFrames.toWorkingSpace(gamma)
         val before = FrameAnalyzer.analyze(image)
         val params = PortraitGrade.apply(image, before, settings).params
 
         val remainingBudget = PortraitGrade.EXPOSURE_MAX_SHIFT - params.appliedDeltaL
+        val preExpected = PortraitGrade.EXPOSURE_TARGET_L - before.medianL
+        val postExpected = (preExpected - params.appliedDeltaL).coerceAtLeast(0f)
         assertTrue(
-            remainingBudget > 5f,
-            "test fixture must leave >5 L* of shared budget, got $remainingBudget (appliedDeltaL=${params.appliedDeltaL})",
+            remainingBudget > 4f,
+            "test fixture must leave >4 L* of shared budget, got $remainingBudget (appliedDeltaL=${params.appliedDeltaL})",
         )
         assertTrue(
-            params.exposureAmount in 0f..4.5f,
-            "exposureAmount=${params.exposureAmount} appears to use pre-grade medianL=${before.medianL} " +
-                "instead of post-shift median (appliedDeltaL=${params.appliedDeltaL}, remainingBudget=$remainingBudget)",
+            params.exposureAmount < remainingBudget - 2f,
+            "exposureAmount=${params.exposureAmount} hit shared limit ($remainingBudget) rather than post-shift median",
+        )
+        assertEquals(
+            postExpected,
+            params.exposureAmount,
+            1.5f,
+            "exposureAmount=${params.exposureAmount} did not match post-shift expectation ($postExpected) " +
+                "(pre=$preExpected, appliedDeltaL=${params.appliedDeltaL})",
         )
     }
 
